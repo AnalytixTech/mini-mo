@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>mini mo — local RAG + distillation</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; max-width: 860px; margin: 2rem auto;
+         padding: 0 1rem; line-height: 1.5; }
+  h1 { margin-bottom: 0; }
+  .sub { color: #888; margin-top: .25rem; }
+  section { border: 1px solid #8884; border-radius: 10px; padding: 1rem 1.25rem;
+            margin: 1rem 0; }
+  button { padding: .5rem 1rem; border-radius: 8px; border: 1px solid #8886;
+           background: #4f7cff; color: #fff; cursor: pointer; font-size: .95rem; }
+  button.secondary { background: transparent; color: inherit; }
+  button:disabled { opacity: .5; cursor: default; }
+  input[type=text], textarea { width: 100%; padding: .55rem; border-radius: 8px;
+           border: 1px solid #8886; background: transparent; color: inherit;
+           font: inherit; box-sizing: border-box; }
+  .row { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+  .pill { display:inline-block; padding:.15rem .5rem; border-radius:999px;
+          background:#8882; font-size:.8rem; margin:.15rem .25rem 0 0; }
+  pre { white-space: pre-wrap; background: #8881; padding: .75rem; border-radius: 8px; }
+  .muted { color: #888; font-size: .85rem; }
+  .ok { color: #2ec27e; } .bad { color: #ff5c5c; }
+  progress { width: 100%; height: 12px; }
+</style>
+</head>
+<body>
+  <h1>mini mo</h1>
+  <p class="sub">Local RAG + Tier-0 distillation. Read documents → ask grounded
+     questions → distill them into reusable knowledge.</p>
+
+  <section id="statusBox">
+    <div class="row">
+      <strong>Status</strong>
+      <span id="llmStatus" class="muted">checking…</span>
+      <button class="secondary" onclick="refresh()">↻ refresh</button>
+    </div>
+    <div id="kbStats" class="muted" style="margin-top:.5rem;"></div>
+    <div id="docList" style="margin-top:.5rem;"></div>
+  </section>
+
+  <section>
+    <h3>1 · Ingest a document</h3>
+    <p class="muted">Supported: .pdf, .txt, .md</p>
+    <div class="row">
+      <input type="file" id="fileInput" accept=".pdf,.txt,.md,.markdown" />
+      <button onclick="ingest()" id="ingestBtn">Ingest</button>
+    </div>
+    <div id="ingestOut" class="muted" style="margin-top:.5rem;"></div>
+  </section>
+
+  <section>
+    <h3>2 · Distill knowledge</h3>
+    <p class="muted">Pick an ingested document; the teacher model turns it into
+       Q&amp;A knowledge stored back in the DB.</p>
+    <div class="row">
+      <select id="distillSelect" style="padding:.5rem;border-radius:8px;"></select>
+      <button onclick="distill()" id="distillBtn">Distill</button>
+    </div>
+    <progress id="distillProg" max="100" value="0" style="display:none;"></progress>
+    <div id="distillOut" class="muted" style="margin-top:.5rem;"></div>
+  </section>
+
+  <section>
+    <h3>3 · Ask</h3>
+    <div class="row">
+      <input type="text" id="question" placeholder="Ask about your documents…"
+             onkeydown="if(event.key==='Enter')ask()" />
+      <button onclick="ask()" id="askBtn">Ask</button>
+    </div>
+    <div id="answer" style="margin-top:.75rem;"></div>
+    <div id="sources" style="margin-top:.5rem;"></div>
+  </section>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+async function refresh() {
+  try {
+    const h = await (await fetch('/health')).json();
+    const llm = h.llm || {};
+    $('llmStatus').innerHTML = llm.ok
+      ? `<span class="ok">● LLM ready</span> (${llm.provider})`
+      : `<span class="bad">● LLM not reachable</span> (${llm.provider}${llm.error ? ': ' + llm.error : ''})`;
+    const s = h.store || {};
+    const kinds = Object.entries(s.by_kind || {}).map(([k,v]) => `${k}: ${v}`).join(' · ');
+    $('kbStats').textContent = `Knowledge base: ${s.total||0} records${kinds ? ' (' + kinds + ')' : ''}`;
+    const docs = s.documents || [];
+    $('docList').innerHTML = docs.length
+      ? 'Documents: ' + docs.map(d => `<span class="pill">${d}</span>`).join('')
+      : '<span class="muted">No documents yet.</span>';
+    const sel = $('distillSelect');
+    sel.innerHTML = docs.map(d => `<option>${d}</option>`).join('') ||
+      '<option value="">(ingest a document first)</option>';
+  } catch (e) {
+    $('llmStatus').innerHTML = `<span class="bad">● server unreachable</span>`;
+  }
+}
+
+async function ingest() {
+  const f = $('fileInput').files[0];
+  if (!f) { $('ingestOut').textContent = 'Choose a file first.'; return; }
+  $('ingestBtn').disabled = true;
+  $('ingestOut').textContent = 'Reading & embedding…';
+  const fd = new FormData(); fd.append('file', f);
+  try {
+    const r = await fetch('/ingest', { method:'POST', body: fd });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.detail || 'failed');
+    $('ingestOut').innerHTML = `<span class="ok">✓</span> ${j.source}: ${j.chunks_added} chunks from ${j.chars} chars.`;
+    refresh();
+  } catch (e) { $('ingestOut').innerHTML = `<span class="bad">✗ ${e.message}</span>`; }
+  $('ingestBtn').disabled = false;
+}
+
+async function distill() {
+  const src = $('distillSelect').value;
+  if (!src) { $('distillOut').textContent = 'Ingest a document first.'; return; }
+  $('distillBtn').disabled = true;
+  $('distillProg').style.display = 'block';
+  $('distillProg').value = 0;
+  $('distillOut').textContent = 'Starting…';
+  try {
+    const r = await fetch('/distill', { method:'POST',
+      headers:{'Content-Type':'application/json'}, body: JSON.stringify({source: src}) });
+    const j = await r.json();
+    poll(j.job_id);
+  } catch (e) {
+    $('distillOut').innerHTML = `<span class="bad">✗ ${e.message}</span>`;
+    $('distillBtn').disabled = false;
+  }
+}
+
+async function poll(id) {
+  try {
+    const j = await (await fetch('/job/' + id)).json();
+    const pct = j.total ? Math.round(100 * j.done / j.total) : 0;
+    $('distillProg').value = pct;
+    $('distillOut').textContent = `${j.status} — ${j.message || ''}`;
+    if (j.status === 'running') { setTimeout(() => poll(id), 800); return; }
+    if (j.status === 'done') {
+      const res = j.result || {};
+      $('distillOut').innerHTML = `<span class="ok">✓</span> ${res.pairs_added} Q&A pairs added from ${res.chunks_processed} chunks.`;
+      refresh();
+    } else {
+      $('distillOut').innerHTML = `<span class="bad">✗ ${j.error || 'failed'}</span>`;
+    }
+  } catch (e) { $('distillOut').innerHTML = `<span class="bad">✗ ${e.message}</span>`; }
+  $('distillBtn').disabled = false;
+}
+
+async function ask() {
+  const q = $('question').value.trim();
+  if (!q) return;
+  $('askBtn').disabled = true;
+  $('answer').innerHTML = '<span class="muted">Thinking…</span>';
+  $('sources').innerHTML = '';
+  try {
+    const r = await fetch('/ask', { method:'POST',
+      headers:{'Content-Type':'application/json'}, body: JSON.stringify({question: q}) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.detail || 'failed');
+    $('answer').innerHTML = `<pre>${escapeHtml(j.answer)}</pre>`;
+    $('sources').innerHTML = (j.sources||[]).map(s =>
+      `<div class="muted">• <span class="pill">${s.kind}</span> ${s.source} — ${escapeHtml(s.preview||'')}…</div>`).join('');
+  } catch (e) { $('answer').innerHTML = `<span class="bad">✗ ${e.message}</span>`; }
+  $('askBtn').disabled = false;
+}
+
+function escapeHtml(s){return (s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
+refresh();
+</script>
+</body>
+</html>
